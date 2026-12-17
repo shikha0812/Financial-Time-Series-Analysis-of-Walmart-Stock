@@ -1,0 +1,339 @@
+---
+title: "Walmart Stock Analysis"
+author: "Shikha Ashara"
+output:
+  pdf_document:
+    latex_engine: pdflatex
+fontsize: 11pt
+geometry: margin=0.75in
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.4, fig.align = "center",
+                      out.width = "90%")
+options(knitr.table.format = "pipe")
+```
+
+```{r packages, include=FALSE}
+library(quantmod)
+library(tseries)
+library(forecast)
+library(fGarch)
+```
+
+```{r data, include=FALSE}
+fmt = function(x, d = 2) formatC(x, format = "f", digits = d)
+pv = function(p) ifelse(p < .0001, "<0.0001", ifelse(p > .9999, ">0.9999", fmt(p, 4)))
+
+getSymbols("WMT", from = "2020-01-01", to = "2025-12-07")
+adj.close = Ad(WMT)
+P = as.numeric(adj.close)
+days = index(adj.close)
+
+lp = log(P)
+r = 100 * diff(lp)
+n = length(r)
+dates = days[-1]
+```
+
+```{r tests, include=FALSE}
+adf.lp = adf.test(lp)
+kpss.lp = kpss.test(lp)
+adf.r = adf.test(r)
+kpss.r = kpss.test(r)
+
+sds = c(sd(lp), sd(diff(lp)), sd(diff(lp, differences = 2)))
+lag1 = acf(r, plot = FALSE)$acf[2]
+lag2 = acf(diff(r), plot = FALSE)$acf[2]
+
+m = mean(r)
+s = sd(r)
+qs = quantile(r, c(.25, .75))
+S = sum((r - m)^3) / ((n - 1) * s^3)
+K = sum((r - m)^4) / ((n - 1) * s^4) - 3
+stat = c(m * sqrt(n) / s, S / sqrt(6 / n), K / sqrt(24 / n))
+p = 2 * pnorm(-abs(stat))
+
+lb.r = Box.test(r, lag = 20, type = "Ljung-Box")
+lb.r2 = Box.test(r^2, lag = 20, type = "Ljung-Box")
+lb.abs = Box.test(abs(r), lag = 20, type = "Ljung-Box")
+```
+
+```{r arima, include=FALSE}
+model.auto = auto.arima(r)
+
+model.0 = arima(r, order = c(0, 0, 0), method = "ML")
+model.ma = arima(r, order = c(0, 0, 1), method = "ML")
+
+theta = -coef(model.ma)["ma1"]
+se = sqrt(model.ma$var.coef["ma1", "ma1"])
+ma.p = 2 * pnorm(-abs(theta / se))
+gain = AIC(model.0) - AIC(model.ma)
+cost = BIC(model.ma) - BIC(model.0)
+
+res0 = residuals(model.0)
+lb.res0 = Box.test(res0, lag = 20, type = "Ljung-Box")
+lb.res0.sq = Box.test(res0^2, lag = 20, type = "Ljung-Box")
+```
+
+```{r garch, include=FALSE}
+garch.ma = garchFit(~ arma(0, 1) + garch(1, 1), data = r, trace = FALSE)
+garch.ma.sum = summary(garch.ma)
+res.ma = residuals(garch.ma, standardize = TRUE)
+lb.ma = Box.test(res.ma, lag = 20, type = "Ljung-Box", fitdf = 1)
+lb.ma.sq = Box.test(res.ma^2, lag = 20, type = "Ljung-Box")
+set.seed(10)
+x = rnorm(1000)
+ks.ma = ks.test(res.ma, x)
+
+garch.norm = garchFit(~ garch(1, 1), data = r, trace = FALSE)
+garch.norm.sum = summary(garch.norm)
+res.norm = residuals(garch.norm, standardize = TRUE)
+lb.norm = Box.test(res.norm, lag = 20, type = "Ljung-Box")
+lb.norm.sq = Box.test(res.norm^2, lag = 20, type = "Ljung-Box")
+set.seed(10)
+x = rnorm(1000)
+ks.norm = ks.test(res.norm, x)
+
+garch.std = garchFit(~ garch(1, 1), data = r, cond.dist = "std", trace = FALSE)
+garch.std.sum = summary(garch.std)
+res.std = residuals(garch.std, standardize = TRUE)
+lb.std = Box.test(res.std, lag = 20, type = "Ljung-Box")
+lb.std.sq = Box.test(res.std^2, lag = 20, type = "Ljung-Box")
+set.seed(10)
+x = rstd(1000, mean = 0, sd = 1, nu = coef(garch.std)["shape"])
+ks.std = ks.test(res.std, x)
+
+garch.sstd = garchFit(~ garch(1, 1), data = r, cond.dist = "sstd", trace = FALSE)
+garch.sstd.sum = summary(garch.sstd)
+res.sstd = residuals(garch.sstd, standardize = TRUE)
+lb.sstd = Box.test(res.sstd, lag = 20, type = "Ljung-Box")
+lb.sstd.sq = Box.test(res.sstd^2, lag = 20, type = "Ljung-Box")
+set.seed(10)
+x = rsstd(1000, mean = 0, sd = 1, nu = coef(garch.sstd)["shape"],
+          xi = coef(garch.sstd)["skew"])
+ks.sstd = ks.test(res.sstd, x)
+
+sk = garch.sstd@fit$matcoef["skew", ]
+sk.p = 2 * pnorm(-abs((sk[1] - 1) / sk[2]))
+
+scores = rbind(
+  c(NA, NA, lb.res0$p.value, lb.res0.sq$p.value, NA),
+  c(garch.ma.sum$ics[c("AIC", "BIC")], lb.ma$p.value, lb.ma.sq$p.value, ks.ma$p.value),
+  c(garch.norm.sum$ics[c("AIC", "BIC")], lb.norm$p.value, lb.norm.sq$p.value, ks.norm$p.value),
+  c(garch.std.sum$ics[c("AIC", "BIC")], lb.std$p.value, lb.std.sq$p.value, ks.std$p.value),
+  c(garch.sstd.sum$ics[c("AIC", "BIC")], lb.sstd$p.value, lb.sstd.sq$p.value, ks.sstd$p.value))
+```
+
+```{r final, include=FALSE}
+b = coef(garch.std)
+co = garch.std@fit$matcoef
+pers = b["alpha1"] + b["beta1"]
+v = b["omega"] / (1 - pers)
+z = res.std
+set.seed(10)
+xt = rstd(n, mean = 0, sd = 1, nu = b["shape"])
+rho = acf(z, lag.max = 30, plot = FALSE)$acf[-1]
+peak = which.max(abs(rho))
+```
+
+```{r fcast, include=FALSE}
+future = as.Date("2025-12-08") + c(0:4, 7:11)
+a = forecast(model.0, h = 10, level = 95)
+g = predict(garch.std, n.ahead = 10, plot = TRUE)
+pa = tail(P, 1) * exp(cumsum(as.numeric(a$mean)) / 100)
+pg = tail(P, 1) * exp(cumsum(g$meanForecast) / 100)
+vol = g$standardDeviation
+```
+
+## Summary
+
+Walmart's adjusted close was **\$`r fmt(tail(P, 1))` on December 5, 2025**. For December 19, my forecasts are **\$`r fmt(pa[10])` with ARIMA** and **\$`r fmt(pg[10])` with Student-t GARCH(1,1)**. The bigger difference is how the models describe risk. I chose GARCH because it captures clusters of large moves and has the lowest AIC and BIC among the GARCH models in Table 4. It still understates some extreme losses.
+
+## From adjusted prices to daily returns
+
+I used getSymbols in R to download Walmart's daily adjusted closing prices (WMT) for January 1, 2020 through December 7, 2025. The `r format(length(P), big.mark = ",")` observations run from January 2, 2020 to December 5, 2025. I used adjusted closes to account for dividends and calculated `r format(n, big.mark = ",")` daily log returns in percent.
+
+$$r_t = 100\,[\log(P_t) - \log(P_{t-1})]$$
+
+```{r history, fig.height=4.4}
+par(mfrow = c(2, 2), mar = c(3, 4, 3, 1))
+plot(days, P, type = "l", main = "Adjusted close", xlab = "", ylab = "Dollars")
+acf(lp, main = "Log price ACF")
+plot(dates, r, type = "l", main = "Daily log return", xlab = "", ylab = "Percent")
+acf(r, main = "Return ACF", ylim = c(-.1, .1))
+```
+
+**Figure 1.** Log prices remain strongly correlated even 30 trading days apart. Returns fluctuate around a much steadier level, with bursts of large moves, especially in early 2020.
+
+### How large were the daily moves?
+
+The middle half of daily log returns fell between `r fmt(qs[1], 3)`% and `r fmt(qs[2], 3)`%. The daily standard deviation was `r fmt(s, 3)`%. The highest daily log return was `r fmt(max(r))`% on `r format(dates[which.max(r)], "%B %d, %Y")`. The lowest was `r fmt(min(r))`% on `r format(dates[which.min(r)], "%B %d, %Y")`.
+
+## Is one difference enough?
+
+**Table 1.** The two stationarity tests support using log returns. ADF tests for a unit root and KPSS tests for level stationarity.
+
+```{r stationarity-table}
+knitr::kable(data.frame(
+  Series = c("Log price", "Daily log return"),
+  ADF = fmt(c(adf.lp$statistic, adf.r$statistic), 3),
+  ADF.p = fmt(c(adf.lp$p.value, adf.r$p.value), 4),
+  KPSS = fmt(c(kpss.lp$statistic, kpss.r$statistic), 3),
+  KPSS.p = fmt(c(kpss.lp$p.value, kpss.r$p.value), 4)),
+  col.names = c("Series", "ADF", "ADF p", "KPSS", "KPSS p"), row.names = FALSE)
+```
+
+At 5%, I rejected stationarity for log prices and a unit root for returns. I used **one difference**. On the unscaled log series, the standard deviation fell from `r fmt(sds[1], 4)` to `r fmt(sds[2], 4)` after one difference and rose to `r fmt(sds[3], 4)` after two. The second difference's lag-one correlation of `r fmt(lag2, 3)` suggests over-differencing.
+
+### What do the returns tell us?
+
+**Table 2.** Two-sided tests on daily returns. The mean is just significant at 5%. The clearest departure from normality is in the tails.
+
+```{r moments-table}
+knitr::kable(data.frame(
+  Null = c("Mean = 0", "Skewness = 0", "Excess kurtosis = 0"),
+  Estimate = c(paste0(fmt(m, 4), "%"), fmt(S, 3), fmt(K, 3)),
+  Statistic = fmt(stat, 3), p = pv(p)), row.names = FALSE)
+```
+
+```{r dependence, fig.height=2.85}
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+pacf(r, main = "Return PACF")
+acf(r^2, main = "Squared returns", ylim = c(-.1, .35))
+qqnorm(r, main = "Normal Q-Q plot", pch = 16, cex = .6)
+qqline(r)
+```
+
+**Figure 2.** Squared returns show several large correlations. Both tails depart from the normal reference line. I rejected zero excess kurtosis but couldn't establish skewness at 5%, so I tried Student-t shocks.
+
+The Ljung-Box test rejects zero autocorrelation through lag 20 for returns ($Q$ = `r fmt(lb.r$statistic)`, p = `r pv(lb.r$p.value)`). This weighs against independent, identically distributed returns. The evidence is stronger for squared returns ($Q$ = `r fmt(lb.r2$statistic)`) and absolute returns ($Q$ = `r fmt(lb.abs$statistic)`), both p < 0.0001. Large moves tend to cluster, so I modeled volatility separately.
+
+## Choosing the models
+
+### Model 1. ARIMA(0,1,0) with drift on log price
+
+The first return autocorrelation (`r fmt(lag1, 3)`) falls inside the approximate bounds of $\pm `r fmt(2 / sqrt(n), 3)`$. I saw no clear cutoff in the ACF or PACF and no regularly spaced spikes suggesting seasonality. I ran auto.arima on returns. It suggested ARMA(`r model.auto$arma[1]`,`r model.auto$arma[2]`), so I compared ARMA(0,1) with ARMA(0,0), each with a constant mean.
+
+Writing the MA term as $a_t - \theta a_{t-1}$, the MA estimate was `r fmt(theta, 4)` (SE = `r fmt(se, 4)`, $t$ = `r fmt(theta / se)`, p = `r pv(ma.p)`). The term lowered total AIC by `r fmt(gain)` but raised total BIC by `r fmt(cost)`. I kept the simpler constant mean because BIC favored it and the MA term wasn't significant at 5%. Table 2 supports including the mean.
+
+For daily log returns in percent, the fitted equation is $r_t =$ `r fmt(coef(model.0), 4)` $+\, a_t$, where $a_t$ is the unexpected return. This gives a constant daily drift in log price and a constant innovation variance of `r fmt(model.0$sigma2, 4)` squared percentage points.
+
+### Model 2. A constant mean with GARCH(1,1)
+
+I started with one lag each for the squared shock and variance. Yesterday's unexpected move and the volatility already present can both affect today's risk. I re-estimated the mean with the variance.
+
+I first compared the two mean choices under normal shocks. The constant mean had lower BIC (Table 4). Keeping that mean, I compared normal, standardized Student-t and skew Student-t shocks. Table 2 didn't establish asymmetry. In the skew model, I also couldn't reject symmetry ($\xi = 1$, estimate `r fmt(sk[1], 3)`, p = `r pv(sk.p)`). The symmetric Student-t model had the lowest BIC.
+
+**Table 3.** Student-t GARCH(1,1) estimates for percentage log returns. The tests against zero apply to the mean and variance coefficients. All four are significant at 5%. The degrees of freedom exceed 2, as required for standardization.
+
+```{r estimates}
+knitr::kable(data.frame(
+  Parameter = c("Daily mean", "Variance constant", "Squared shock",
+                "Lagged variance", "Student-t degrees of freedom"),
+  Estimate = fmt(co[, 1], 4), SE = fmt(co[, 2], 4),
+  t = c(fmt(co[1:4, 3], 3), ""), p = c(pv(co[1:4, 4]), "")),
+  align = "lrrrr", row.names = FALSE)
+```
+
+With standardized Student-t shocks $z_t$, the fitted equations are
+
+$$r_t = `r fmt(b["mu"], 4)` + a_t, \qquad a_t = \sigma_t z_t$$
+
+$$\sigma_t^2 = `r fmt(b["omega"], 4)` + `r fmt(b["alpha1"], 4)`\, a_{t-1}^2 + `r fmt(b["beta1"], 4)`\, \sigma_{t-1}^2$$
+
+## How well do the models fit?
+
+**Table 4.** Student-t GARCH has the lowest AIC and BIC among the GARCH models. The last three columns give p-values. The two Ljung-Box tests use 20 lags for residuals and their squares. GARCH residuals are standardized. AIC and BIC from arima() are on a different scale from garchFit(), so ARIMA is judged by its residual tests.
+
+```{r comparison}
+knitr::kable(data.frame(
+  Model = c("ARIMA with drift", "MA(1) + normal GARCH", "Normal GARCH",
+            "Student-t GARCH", "Skew Student-t GARCH"),
+  AIC = c("N/A", fmt(scores[-1, 1], 4)), BIC = c("N/A", fmt(scores[-1, 2], 4)),
+  Residuals = pv(scores[, 3]), Squared = pv(scores[, 4]),
+  KS = c("N/A", pv(scores[-1, 5]))), align = "lrrrrr", row.names = FALSE)
+```
+
+For ARIMA, I reject zero autocorrelation in both the residuals and their squares. Even after removing the mean, large shocks cluster. For Student-t GARCH, neither test detected significant autocorrelation through lag 20. With no clear need for more lags, I retained GARCH(1,1). The model allows returns to be uncorrelated yet dependent through volatility.
+
+I used a two-sample Kolmogorov-Smirnov (KS) test to compare each GARCH model's standardized residuals with 1,000 simulated shocks from its fitted distribution. At 5%, I rejected both normal specifications. Neither Student-t specification was rejected.
+
+```{r diagnostics, fig.height=2.85}
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+acf(z, lag.max = 30, main = "Residual ACF", ylim = c(-.1, .1))
+acf(z^2, lag.max = 30, main = "Squared residuals", ylim = c(-.1, .1))
+qqplot(xt, z, main = "Student-t Q-Q", pch = 16, cex = .6,
+       xlab = "Simulated Student-t shocks", ylab = "Standardized residuals")
+abline(0, 1)
+```
+
+**Figure 3.** Most correlations are small. The residual spike at lag `r peak` (`r fmt(rho[peak], 3)`) falls just outside the bands and beyond the 20 lags tested. The lowest points fall below the reference line.
+
+### Where the model falls short
+
+On `r format(dates[which.min(z)], "%B %d, %Y")`, the return was `r fmt(abs(min(z)), 1)` fitted standard deviations below the mean, beyond the most extreme of `r format(n, big.mark = ",")` shocks simulated from the fitted Student-t distribution (`r fmt(min(xt), 1)`). The overall fit is better, but the model still understates the size of some losses. The comparison measures fit over this sample. It doesn't establish which model will forecast future prices more accurately.
+
+## The next ten trading days
+
+Both models forecast a constant daily log return. The ARIMA forecast is `r fmt(a$mean[1], 3)`% with a 95% interval from `r fmt(a$lower[1], 3)`% to `r fmt(a$upper[1], 3)`% each day. GARCH forecasts `r fmt(g$meanForecast[1], 3)`% and lets daily volatility change.
+
+**Table 5.** The two price paths start at the December 5 adjusted close. As GARCH volatility (SD) falls, the 95% interval for each day's log return narrows. Prices are in dollars.
+
+```{r forecasts-table}
+knitr::kable(data.frame(
+  Date = format(future, "%b %d"), SD = fmt(vol, 3),
+  Lower = fmt(g$lowerInterval, 3), Upper = fmt(g$upperInterval, 3),
+  ARIMA = fmt(pa), GARCH = fmt(pg)),
+  col.names = c("Date", "SD (%)", "Lower (%)", "Upper (%)", "ARIMA", "GARCH"),
+  align = "lrrrrr", row.names = FALSE)
+```
+
+```{r forecast-plot, fig.height=2.4}
+par(mar = c(4, 4, 2, 1))
+plot(-39:0, tail(r, 40), type = "l", xlim = c(-39, 10),
+     ylim = range(tail(r, 40), g$lowerInterval, g$upperInterval),
+     ylab = "Log return (%)", xlab = "Trading days relative to December 5")
+abline(v = 0, lty = 3)
+lines(1:10, g$meanForecast, type = "o", pch = 16)
+lines(1:10, g$lowerInterval, lty = 2)
+lines(1:10, g$upperInterval, lty = 2)
+```
+
+**Figure 4.** The last 40 returns and the next ten GARCH forecasts. The dashed limits allow for a gain or a loss on every day.
+
+### What the forecasts mean
+
+The shock and lagged variance coefficients are positive and sum to **`r fmt(pers, 3)`**, below one. About `r fmt(100 * pers, 0)`% of the gap between forecast variance and its long-run level carries over each day. The implied long-run variance is `r fmt(v, 3)`, below the sample variance of `r fmt(var(r), 3)`. Daily volatility eases from `r fmt(vol[1], 3)`% to `r fmt(vol[10], 3)`%, approaching `r fmt(sqrt(v), 3)`%.
+
+I multiplied the last price by exp(sum of forecast log returns / 100). The paths differ by \$`r fmt(abs(pg[10] - pa[10]))` on day ten. These forecasts hold the estimates fixed. One day's move could erase the entire projected gain.
+
+## Conclusion
+
+Overall, the tests and models all pointed me toward the same choice. After one difference the returns looked stationary, but the squared returns still showed that big moves come in clusters. Model 1 could not handle this, while the GARCH models could, and the Student-t version also fit the heavy tails best. The two price forecasts for December 19 ended up very close, so I think the main benefit of using GARCH is that it gives a better picture of how risky the stock is from day to day. One limitation is that the model assumes its parameters stay the same over the whole sample.
+
+\newpage
+
+## Appendix: R code and output {#appendix}
+
+```{r appendix, echo=TRUE, eval=FALSE, ref.label=c("packages","data","tests","arima","garch","final","fcast","history","stationarity-table","moments-table","dependence","estimates","comparison","diagnostics","forecasts-table","forecast-plot")}
+```
+
+```{r appendix-output, echo=TRUE}
+adf.lp
+kpss.lp
+adf.r
+kpss.r
+lb.r
+lb.r2
+lb.abs
+model.auto
+model.ma
+summary(garch.std)
+scores
+g
+```
